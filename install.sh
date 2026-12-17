@@ -2,7 +2,8 @@
 #
 # install.sh — развёртывание страницы-заглушки «Виды бань» одной командой.
 # Работа только по HTTPS: HTTP используется исключительно для ACME-челленджа
-# и редиректа на HTTPS.
+# и редиректа на HTTPS. HTTPS-блок слушает 127.0.0.1:8443 (за внешним
+# прокси/CDN, как в рабочем конфиге us1.cmbox.su).
 #
 # Использование:
 #   curl -fsSL https://raw.githubusercontent.com/korobko099/banya-stub/main/install.sh \
@@ -22,7 +23,8 @@ GITHUB_REF="${GITHUB_REF:-main}"
 #     | sudo GITHUB_TOKEN="$GITHUB_TOKEN" bash -s -- --domain ...
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 
-WEB_ROOT="/var/www/banya-stub"
+WEB_ROOT="/var/www/site"
+ACME_ROOT="/var/www/html"
 SITE_NAME="banya-stub"
 NGINX_CONF="/etc/nginx/sites-available/${SITE_NAME}.conf"
 
@@ -106,7 +108,7 @@ fi
 log "Устанавливаю пакеты (nginx, certbot, ...) ..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq nginx certbot python3-certbot-nginx curl tar ca-certificates openssl
+apt-get install -y -qq nginx certbot curl tar ca-certificates openssl
 
 # ---------------------------------------------------------------------------
 # Скачивание репозитория (без git, через codeload)
@@ -137,8 +139,12 @@ chown -R www-data:www-data "$WEB_ROOT"
 find "$WEB_ROOT" -type d -exec chmod 755 {} +
 find "$WEB_ROOT" -type f -exec chmod 644 {} +
 
+# Каталог для ACME-челленджа
+mkdir -p "$ACME_ROOT/.well-known/acme-challenge"
+chown -R www-data:www-data "$ACME_ROOT"
+
 # ---------------------------------------------------------------------------
-# Конфиг Nginx (временный HTTP-блок)
+# Конфиг Nginx (HTTP-блок)
 # ---------------------------------------------------------------------------
 log "Создаю конфиг Nginx ..."
 sed -e "s/__SITE_DOMAIN__/${DOMAIN}/g" \
@@ -152,7 +158,7 @@ nginx -t
 systemctl reload nginx
 
 # ---------------------------------------------------------------------------
-# Сертификат Let's Encrypt (обязателен)
+# Сертификат Let's Encrypt (обязателен), аутентификация webroot
 # ---------------------------------------------------------------------------
 CERT_DIR="/etc/letsencrypt/live/${DOMAIN}"
 CERT_OK=0
@@ -167,8 +173,8 @@ if [[ -f "$CERT_DIR/fullchain.pem" && -f "$CERT_DIR/privkey.pem" ]]; then
 fi
 
 if [[ $CERT_OK -eq 0 ]]; then
-  log "Выпускаю сертификат для $DOMAIN (certbot --nginx) ..."
-  CERT_ARGS=(--nginx -d "$DOMAIN" --non-interactive --agree-tos --redirect)
+  log "Выпускаю сертификат для $DOMAIN (certbot --webroot) ..."
+  CERT_ARGS=(certonly --webroot -w "$ACME_ROOT" -d "$DOMAIN" --non-interactive --agree-tos)
   if [[ -n "$EMAIL" ]]; then
     CERT_ARGS+=(--email "$EMAIL")
   else
@@ -177,30 +183,13 @@ if [[ $CERT_OK -eq 0 ]]; then
   [[ -n "$STAGING" ]] && CERT_ARGS+=(--staging)
 
   if ! certbot "${CERT_ARGS[@]}"; then
-    die "Выпуск сертификата не удался. Проверьте DNS-запись, открытость портов 80/443 и повторите."
+    die "Выпуск сертификата не удался. Проверьте DNS-запись, открытость порта 80 и повторите."
   fi
   log "Сертификат выпущен."
 fi
 
 # ---------------------------------------------------------------------------
-# HTTPS-блок: автоопределение синтаксиса http2 по версии Nginx
-# ---------------------------------------------------------------------------
-NGINX_VER="$(nginx -v 2>&1 | sed -n 's|.*/\([0-9.]*\).*|\1|p')"
-NGINX_MAJOR="${NGINX_VER%%.*}"
-REST="${NGINX_VER#*.}"
-NGINX_MINOR="${REST%%.*}"
-
-if [[ "$NGINX_MAJOR" -gt 1 ]] || { [[ "$NGINX_MAJOR" -eq 1 && "$NGINX_MINOR" -ge 25 ]]; }; then
-  HTTP2_DIRECTIVE="    http2 on;          # Nginx >= 1.25.1"
-  LISTEN_443="    listen 443 ssl;"
-else
-  HTTP2_DIRECTIVE="    # http2 on;       # не поддерживается Nginx $NGINX_VER (< 1.25.1)"
-  LISTEN_443="    listen 443 ssl http2; # Nginx < 1.25.1"
-fi
-log "Nginx $NGINX_VER: HTTPS-блок с '${LISTEN_443#    }'"
-
-# ---------------------------------------------------------------------------
-# Дописываем HTTPS-блок в конфиг (идемпотентно)
+# Дописываем HTTPS-блок (127.0.0.1:8443) в конфиг, идемпотентно
 # ---------------------------------------------------------------------------
 if ! grep -q "# === HTTPS (managed by install.sh) ===" "$NGINX_CONF"; then
   log "Дописываю HTTPS-блок в $NGINX_CONF ..."
@@ -208,76 +197,35 @@ if ! grep -q "# === HTTPS (managed by install.sh) ===" "$NGINX_CONF"; then
 
 # === HTTPS (managed by install.sh) ===
 server {
-${LISTEN_443}
+    listen 127.0.0.1:8443 ssl http2;
     server_name ${DOMAIN};
+
+    ssl_certificate /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
 
     root ${WEB_ROOT};
     index index.html;
-
-    ssl_certificate     /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_stapling on;
-    ssl_stapling_verify on;
-${HTTP2_DIRECTIVE}
-
-    # HSTS: запрещаем HTTP полностью
-    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
-    add_header X-Content-Type-Options "nosniff" always;
-    add_header X-Frame-Options "SAMEORIGIN" always;
-    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
-
-    # ACME-челлендж — оставляем доступным по HTTPS тоже
-    location ^~ /.well-known/acme-challenge/ {
-        default_type "text/plain";
-        root /var/www/banya-stub;
-        try_files \$uri =404;
-    }
-
-    # Статика с кешированием
-    location ~* \.(css|js|jpg|jpeg|png|webp|svg|ico|woff2?)\$ {
-        expires 30d;
-        add_header Cache-Control "public, immutable";
-        try_files \$uri =404;
-    }
-
-    # SPA-фолбэк
-    location / {
-        try_files \$uri \$uri/ /index.html;
-    }
-
-    # Скрытые файлы — запрет
-    location ~ /\. {
-        deny all;
-    }
-
-    gzip on;
-    gzip_types text/css application/javascript image/svg+xml;
-    gzip_min_length 1024;
 }
 EOF
 else
   log "HTTPS-блок уже есть в конфиге — пропускаю."
 fi
 
-# Гарантируем редирект с HTTP (идемпотентно)
-if ! grep -q "# redirect to HTTPS" "$NGINX_CONF"; then
-  sed -i '/location \/ {/i\    # redirect to HTTPS' "$NGINX_CONF"
-fi
-
-# ---------------------------------------------------------------------------
-# Финальная проверка и пост-проверка
-# ---------------------------------------------------------------------------
 nginx -t
 systemctl reload nginx
 
+# ---------------------------------------------------------------------------
+# Пост-проверка: запрос к локальному 8443 с правильным SNI
+# ---------------------------------------------------------------------------
 log "Проверяю ответ сервера ..."
-HTTP_CODE="$(curl -fsS -o /dev/null -w "%{http_code}" "https://${DOMAIN}/" || echo "000")"
+HTTP_CODE="$(curl -kfsS --resolve "${DOMAIN}:8443:127.0.0.1" \
+  -o /dev/null -w "%{http_code}" "https://${DOMAIN}:8443/" || echo "000")"
 if [[ "$HTTP_CODE" != "200" ]]; then
-  die "Сайт не отвечает по https://${DOMAIN}/ (код $HTTP_CODE). Смотрите journalctl -u nginx."
+  die "Nginx не отвечает на https://127.0.0.1:8443 (код $HTTP_CODE). Смотрите journalctl -u nginx."
 fi
 
 # Автообновление сертификата
 systemctl enable --now certbot.timer >/dev/null 2>&1 || true
 
-log "Готово: https://${DOMAIN}/"
+log "Готово. Локально: https://127.0.0.1:8443/ (SNI: ${DOMAIN})"
